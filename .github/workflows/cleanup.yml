@@ -3,7 +3,6 @@ name: Cleanup Container Images
 on:
   workflow_dispatch:
 
-
 permissions:
   contents: write
   packages: write
@@ -15,71 +14,84 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-    - name: Delete assets from older releases
-      env:
-        GH_TOKEN: ${{ github.token }}
-        CURRENT_TAG: ${{ github.ref_name }}
-      run: |
-        gh api --paginate \
-          "repos/$GITHUB_REPOSITORY/releases" \
-          --jq '.[] | select(.tag_name != env.CURRENT_TAG) | .assets[].id' |
-        while read -r asset_id; do
-          [ -z "$asset_id" ] && continue
-          echo "Deleting old release asset: $asset_id"
-          gh api -X DELETE \
-            "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
-        done
-          
-    - name: Delete old image versions
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        OWNER: ${{ github.repository_owner }}
-        PACKAGE: ${{ github.event.repository.name }}
-      run: |
-        set -euo pipefail
+      - name: Delete assets from older releases (keep latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          LATEST_TAG=$(gh api "repos/$REPO/releases/latest" --jq '.tag_name // empty')
+          echo "Keeping assets for latest release: ${LATEST_TAG:-<none>}"
 
-        echo "Fetching package versions..."
-        gh api --paginate \
-          "/orgs/$OWNER/packages/container/$PACKAGE/versions?per_page=100" \
-          | jq -s '[ .[] | if type == "array" then .[] else . end ]' \
-          > versions.json
+          gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq --arg latest "$LATEST_TAG" '
+              .[]
+              | select(.tag_name != $latest)
+              | .assets[].id
+            ' | while read -r asset_id; do
+            [ -z "$asset_id" ] && continue
+            echo "Deleting old release asset: $asset_id"
+            gh api -X DELETE "repos/$REPO/releases/assets/$asset_id"
+          done
 
-        # Keep "latest" and the two newest vX.Y.Z semantic releases.
-        jq -r '
-          def semver_tuple:
-            capture("^v(?<maj>[0-9]+)\\.(?<min>[0-9]+)\\.(?<pat>[0-9]+)$")
-            | [(.maj | tonumber), (.min | tonumber), (.pat | tonumber)];
+      - name: Delete old image versions
+        env:
+          GH_TOKEN: ${{ secrets.GHCR_DELETE_TOKEN || github.token }}
+          OWNER: ${{ github.repository_owner }}
+          PACKAGE: rgugamejam2026-api
+        run: |
+          set -euo pipefail
+          echo "Fetching package versions for $OWNER/$PACKAGE..."
 
-          [
-            .[]
-            | {
-                id: .id,
-                tags: (.metadata.container.tags // []),
-                semvers: [
-                  (.metadata.container.tags // [])[]
-                  | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
-                  | semver_tuple
-                ]
-              }
-          ] as $items
-          | ([ $items[] | select(.tags | index("latest") != null) | .id ]) as $latest_ids
-          | ([ $items[] | select(.semvers | length > 0) ] | sort_by(.semvers | max) | reverse | .[0:2] | map(.id)) as $semver_ids
-          | ($latest_ids + $semver_ids | unique) as $keep_ids
-          | $items[]
-          | select(.id as $id | ($keep_ids | index($id)) == null)
-          | .id
-        ' versions.json > delete.txt
+          ENDPOINT="/orgs/$OWNER/packages/container/$PACKAGE/versions?per_page=100"
+          if ! gh api --paginate "$ENDPOINT" \
+            | jq -s '[ .[] | if type == "array" then .[] else . end ]' \
+            > versions.json; then
+            echo "Org endpoint failed; checking user package endpoint..."
+            ENDPOINT="/users/$OWNER/packages/container/$PACKAGE/versions?per_page=100"
+            if ! gh api --paginate "$ENDPOINT" \
+              | jq -s '[ .[] | if type == "array" then .[] else . end ]' \
+              > versions.json; then
+              echo "Package $PACKAGE not found or inaccessible for $OWNER; skipping."
+              exit 0
+            fi
+          fi
 
-        echo "IDs queued for deletion:"
-        cat delete.txt
+          # Keep "latest" and the two newest vX.Y.Z semantic releases.
+          jq -r '
+            def semver_tuple:
+              capture("^v(?<maj>[0-9]+)\\.(?<min>[0-9]+)\\.(?<pat>[0-9]+)$")
+              | [(.maj | tonumber), (.min | tonumber), (.pat | tonumber)];
 
-        while IFS= read -r id; do
-          [ -z "$id" ] && continue
+            [
+              .[]
+              | {
+                  id: .id,
+                  tags: (.metadata.container.tags // []),
+                  semvers: [
+                    (.metadata.container.tags // [])[]
+                    | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))
+                    | semver_tuple
+                  ]
+                }
+            ] as $items
+            | ([ $items[] | select(.tags | index("latest") != null) | .id ]) as $latest_ids
+            | ([ $items[] | select(.semvers | length > 0) ] | sort_by(.semvers | max) | reverse | .[0:2] | map(.id)) as $semver_ids
+            | ($latest_ids + $semver_ids | unique) as $keep_ids
+            | $items[]
+            | select(.id as $id | ($keep_ids | index($id)) == null)
+            | .id
+          ' versions.json > delete.txt
 
-          echo "Deleting old image version $id"
-          gh api --method DELETE \
-            "/orgs/$OWNER/packages/container/$PACKAGE/versions/$id"
-        done < delete.txt
+          echo "IDs queued for deletion:"
+          cat delete.txt
+
+          BASE_PATH="${ENDPOINT%%\?*}"
+          while IFS= read -r id; do
+            [ -z "$id" ] && continue
+            echo "Deleting old image version $id"
+            gh api --method DELETE "$BASE_PATH/$id"
+          done < delete.txt
 
   cleanup-caches:
     name: Clean old Actions caches
@@ -87,22 +99,19 @@ jobs:
     permissions:
       actions: write
     steps:
-    - name: Delete caches older than 24 hours
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        GH_REPO: ${{ github.repository }}
-      run: |
-        set -euo pipefail
-
-        cutoff=$(date -u -d '24 hours ago' +%s)
-
-        gh api --paginate "repos/$GH_REPO/actions/caches?per_page=100" \
-          --jq '.actions_caches[] | [.id, .created_at] | @tsv' |
-        while IFS=$'\t' read -r id created; do
-          created_ts=$(date -u -d "$created" +%s)
-
-          if [ "$created_ts" -lt "$cutoff" ]; then
-            echo "Deleting cache $id ($created)"
-            gh api --method DELETE "repos/$GH_REPO/actions/caches/$id"
-          fi
-        done
+      - name: Delete caches older than 24 hours
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d '24 hours ago' +%s)
+          gh api --paginate "repos/$GH_REPO/actions/caches?per_page=100" \
+            --jq '.actions_caches[] | [.id, .created_at] | @tsv' |
+          while IFS=$'\t' read -r id created; do
+            created_ts=$(date -u -d "$created" +%s)
+            if [ "$created_ts" -lt "$cutoff" ]; then
+              echo "Deleting cache $id ($created)"
+              gh api --method DELETE "repos/$GH_REPO/actions/caches/$id"
+            fi
+          done
